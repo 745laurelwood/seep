@@ -1,3 +1,5 @@
+<img src="public/icon.svg" alt="Seep logo" width="80" height="80" />
+
 # Seep
 
 A web-based version of **Seep**, the classic Indian 4-player team card game. Play against AI opponents or with friends in a shared room.
