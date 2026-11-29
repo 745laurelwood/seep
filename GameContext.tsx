@@ -15,6 +15,7 @@ export interface GameContextValue {
   isSpectator: boolean;
   peerId: string;
   joinId: string;
+  inviteCode: string;
   isDisconnected: boolean;
 
   // Selection
@@ -48,8 +49,9 @@ export interface GameContextValue {
   canCapture: boolean;
   canBuild: boolean;
   buildTarget: number | undefined;
+  buildTargets: number[];
   actionReasons: { throw?: string; capture?: string; build?: string };
-  executeAction: (type: 'CAPTURE' | 'THROW' | 'BUILD') => void;
+  executeAction: (type: 'CAPTURE' | 'THROW' | 'BUILD', buildRank?: number) => void;
   executeBid: () => void;
   canBid: boolean;
   bidReason?: string;

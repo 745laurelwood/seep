@@ -18,7 +18,7 @@ export const PlayerHand: React.FC<PlayerHandProps> = ({ playerIndex, position })
     selectedCardId, setSelectedCardId,
     setShowMyCaptures,
     visualThrow, sweepingToPlayer,
-    canThrow, canCapture, canBuild, buildTarget, actionReasons,
+    canThrow, canCapture, canBuild, buildTarget, buildTargets, actionReasons,
     executeAction, executeBid, canBid, bidReason,
   } = useGame();
 
@@ -122,6 +122,7 @@ export const PlayerHand: React.FC<PlayerHandProps> = ({ playerIndex, position })
                 canCapture={canCapture}
                 canBuild={canBuild}
                 buildTarget={buildTarget}
+                buildTargets={buildTargets}
                 onAction={executeAction}
                 reasons={actionReasons}
               />

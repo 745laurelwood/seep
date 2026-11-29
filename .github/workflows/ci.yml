@@ -40,3 +40,8 @@ jobs:
 
       - name: "🚀 Build the project"
         run: npm run build
+
+      - name: Typecheck and test game rules and transport
+        run: |
+          npm run typecheck
+          npm test

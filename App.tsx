@@ -2,10 +2,12 @@ import React, { useState, useEffect, useReducer, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import mqtt from 'mqtt';
 import { Card, ChatMessage, GameState, House, Player, Spectator, Suit } from './types';
-import { findSumCombinations, getPossibleMoves, canCaptureWithRank, canPerfectlyPartition } from './utils/gameLogic';
+import { findSumCombinations, getPossibleMoves, canCaptureWithRank, canPerfectlyPartition, canCaptureFromFloor, getBuildOptions } from './utils/gameLogic';
 import { sounds } from './utils/sound';
 import { flipTransition } from '@laurelwood/card-class';
 import { loadSession, saveSession, clearSession, SavedSession } from './utils/session';
+import { createIdentity, restoreIdentity, serializeIdentity, makeInvite, parseInvite, createHostTransport, createClientTransport, HostTransport, ClientTransport, Identity, WirePacket } from './utils/secureTransport';
+import { redactStateForSeat, revealPlayedCard, isLegalMove, sanitizeClientAction } from './utils/multiplayer';
 import {
   getRankLabel,
   SEEP_ANIM_DURATION_MS, AI_BID_DELAY_MS, AI_PLAY_DELAY_MS, RESHUFFLE_DELAY_MS,
@@ -13,7 +15,7 @@ import {
 } from './constants';
 import {
   NUM_PLAYERS,
-  MIN_HOUSE_RANK, MAX_HOUSE_RANK, VALID_HOUSE_RANKS,
+  MIN_HOUSE_RANK, VALID_HOUSE_RANKS,
   getPointsForCard,
 } from './rules';
 import { Action, INITIAL_STATE, makeEmptyPlayer, gameReducer } from './gameReducer';
@@ -62,6 +64,7 @@ export default function App() {
   const [isHost, setIsHost] = useState(false);
   const [peerId, setPeerId] = useState('');
   const [joinId, setJoinId] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
   const [playerName, setPlayerName] = useState(() => localStorage.getItem('seep_playerName') || '');
   const [fragileHouses, setFragileHouses] = useState(() => {
     const saved = localStorage.getItem('seep_fragileHouses');
@@ -73,7 +76,7 @@ export default function App() {
   const [isSpectator, setIsSpectator] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
   const mqttClientRef = useRef<mqtt.MqttClient | null>(null);
-  const handleDataRef = useRef<(data: any) => void>(() => {});
+  const handleDataRef = useRef<(data: any, senderPeerId: string) => Promise<void>>(async () => {});
   const stateRef = useRef(state);
   const peerIdRef = useRef('');
   const isOrchestratingRef = useRef(false);
@@ -82,6 +85,15 @@ export default function App() {
   const wakeLockRef = useRef<any | null>(null);
   const hostInitializedRef = useRef(false);
   const hostRoomIdRef = useRef<string | null>(null);
+  const inviteCodeRef = useRef('');
+  const secureIdentityRef = useRef<Identity | null>(null);
+  const identityPromiseRef = useRef<Promise<Identity> | null>(null);
+  const hostTransportRef = useRef<HostTransport | null>(null);
+  const clientTransportRef = useRef<ClientTransport | null>(null);
+  const peerLastSeenRef = useRef(new Map<string, number>());
+  const lastHostSeenRef = useRef(Date.now());
+  const lastHandshakeRef = useRef(0);
+  const executeOrchestratedMoveRef = useRef<(payload: any, commit: (payload: any) => void, onStep1?: () => void) => Promise<void>>(async () => {});
 
   // Identity of *this* host session. Room ids are reused (session resume keeps
   // the old code, and the 4-char space is small on a shared public broker), so
@@ -93,13 +105,54 @@ export default function App() {
   const hostBootTsRef = useRef(0);
   const syncSeqRef = useRef(0);
 
-  const syncEnvelope = (payload: GameState) => JSON.stringify({
+  const syncEnvelope = (payload: GameState) => ({
     type: 'SYNC_STATE',
     payload,
     hostBootId: hostBootIdRef.current,
     hostBootTs: hostBootTsRef.current,
     seq: ++syncSeqRef.current,
   });
+
+  const ensureIdentity = (): Promise<Identity> => {
+    if (!identityPromiseRef.current) identityPromiseRef.current = (async () => {
+      const saved = localStorage.getItem('seep_transport_identity_v1');
+      const identity = saved ? await restoreIdentity(JSON.parse(saved)) : await createIdentity();
+      localStorage.setItem('seep_transport_identity_v1', JSON.stringify(await serializeIdentity(identity)));
+      secureIdentityRef.current = identity;
+      return identity;
+    })();
+    return identityPromiseRef.current;
+  };
+
+  const publishWire = (packet: WirePacket) => {
+    const client = mqttClientRef.current;
+    const room = hostRoomIdRef.current;
+    if (client && room && packet.type === 'SECURE_MESSAGE' && packet.roomId === room) client.publish(`seep_game_${room}`, JSON.stringify(packet));
+  };
+  const sendToPeer = async (peerId: string, payload: unknown) => {
+    const transport = hostTransportRef.current;
+    if (!transport) return;
+    try { publishWire(await transport.seal(peerId, payload)); } catch { /* peer has not reauthenticated yet */ }
+  };
+  const sendToHost = async (payload: unknown) => {
+    const transport = clientTransportRef.current;
+    if (!transport?.ready) return;
+    try { publishWire(await transport.seal(payload)); } catch (error) { console.error('Encrypted send failed:', error); }
+  };
+  const broadcastMessage = async (payload: unknown) => {
+    const snapshot = stateRef.current;
+    const peers = [...snapshot.players.filter(p => p.isHuman).map(p => p.peerId), ...snapshot.spectators.map(p => p.peerId)];
+    for (const id of peers) if (id && id !== secureIdentityRef.current?.peerId) await sendToPeer(id, payload);
+  };
+  const broadcastState = async (snapshot: GameState) => {
+    const stamp = syncEnvelope(snapshot);
+    for (const player of snapshot.players) {
+      if (player.isHuman && player.peerId && player.peerId !== secureIdentityRef.current?.peerId) {
+        await sendToPeer(player.peerId, { ...stamp, payload: redactStateForSeat(snapshot, player.id) });
+      }
+    }
+    for (const spectator of snapshot.spectators) await sendToPeer(spectator.peerId, { ...stamp, payload: redactStateForSeat(snapshot) });
+  };
 
   // Close any live client before opening another. Every mqtt.connect() that
   // isn't torn down leaves a still-subscribed socket whose message handler
@@ -108,6 +161,8 @@ export default function App() {
   const teardownClient = () => {
     const existing = mqttClientRef.current;
     mqttClientRef.current = null;
+    hostTransportRef.current = null;
+    clientTransportRef.current = null;
     if (existing) { try { existing.end(true); } catch { /* already gone */ } }
   };
   useEffect(() => () => teardownClient(), []);
@@ -150,7 +205,7 @@ export default function App() {
         if (!client.connected) { client.reconnect(); return; }
       } catch { /* fall through */ }
       try {
-        client.publish(`seep_game_${roomId}`, syncEnvelope(stateRef.current));
+        void broadcastState(stateRef.current);
       } catch (e) { console.error('Host wake rebroadcast error:', e); }
     };
     document.addEventListener('visibilitychange', onVis);
@@ -177,8 +232,8 @@ export default function App() {
       // Socket still live — republish PLAYER_JOINED so the host rebroadcasts
       // SYNC_STATE to us in case we missed anything during the suspend.
       try {
-        const payload = { type: 'PLAYER_JOINED', payload: { name: info.name, peerId: info.myPeerId } };
-        client.publish(`seep_game_${info.roomId}`, JSON.stringify(payload));
+        const transport = clientTransportRef.current;
+        if (transport) { lastHandshakeRef.current = Date.now(); void transport.hello().then(publishWire).catch(() => {}); }
       } catch (e) { console.error('Client re-associate error:', e); }
     };
     document.addEventListener('visibilitychange', onVis);
@@ -248,7 +303,7 @@ export default function App() {
     const me = state.players.find(p => p.peerId === peerId);
     saveSession({
       role: 'client',
-      roomId: state.roomId,
+      roomId: inviteCodeRef.current,
       playerName: me?.name || playerName,
       myPeerId: peerId,
     });
@@ -269,437 +324,262 @@ export default function App() {
     prevSeepsTotal.current = currentTotal;
   }, [state?.seeps, state?.gamePhase]);
 
-  // Strip every hand and the floor + houses-in-progress from the state. Used
-  // to build the redacted payload the host pushes to the spectator topic;
-  // ensures a watcher can't sniff anyone's cards off the wire. (For seep,
-  // the floor/houses are public info, so we leave those alone.)
-  const redactStateForSpectators = (s: GameState): GameState => ({
-    ...s,
-    players: s.players.map(p => ({ ...p, hand: [] })),
-    deck: [],
-  });
-
-  // Action types that a (legitimate) seated client is allowed to dispatch
-  // remotely. Everything else (round/game lifecycle, lobby admin, log) is
-  // host-only and silently dropped if it shows up over the wire.
-  const CLIENT_ALLOWED_ACTIONS = new Set<Action['type']>([
-    'BID', 'PLAY_MOVE', 'SET_PLAYER_TEAM', 'SEND_CHAT', 'RETURN_TO_LOBBY',
-  ]);
-
-  // ── Networking: broadcast state to clients ──
-  // Full state goes to the table topic (players); a redacted copy goes to the
-  // audience topic (spectators). The redacted copy is skipped when nobody is
-  // watching — a full state snapshot is tens of KB and this effect runs on
-  // every state change, so publishing it twice doubles the host's outbound
-  // load for no reader. Joining spectators are pushed a snapshot explicitly by
-  // the PLAYER_JOINED handler, so they never wait on this effect.
+  // Every broker payload is authenticated and encrypted for one peer. Only
+  // the authoritative host keeps all hands and the undealt deck.
   useEffect(() => {
-    if (!isHost || !isMultiplayer || !mqttClientRef.current || !state.roomId) return;
-    const client = mqttClientRef.current;
-    try {
-      client.publish(`seep_game_${state.roomId}`, syncEnvelope(state));
-      if (state.spectators?.length) {
-        client.publish(`seep_game_${state.roomId}_spec`, syncEnvelope(redactStateForSpectators(state)));
-      }
-    } catch (e) { console.error('Host broadcast error:', e); }
+    if (isHost && isMultiplayer && mqttClientRef.current && state.roomId) void broadcastState(state);
   }, [state, isHost, isMultiplayer]);
 
   useEffect(() => {
-    handleDataRef.current = (data: any) => {
+    handleDataRef.current = async (data: any, senderPeerId: string) => {
       const s = stateRef.current;
-      const room = s.roomId;
-      if (!room) return;
-      const client = mqttClientRef.current;
-      const publishMain = (msg: any) => {
-        if (!client) return;
-        try { client.publish(`seep_game_${room}`, JSON.stringify(msg)); } catch (e) { console.error('publishMain error:', e); }
-      };
-      // Publishers for stamped SYNC_STATE frames — these must go out with
-      // the host's boot identity, not as a bare {type, payload} object.
-      const publishSyncMain = (payload: GameState) => {
-        if (!client) return;
-        try { client.publish(`seep_game_${room}`, syncEnvelope(payload)); } catch (e) { console.error('publishSyncMain error:', e); }
-      };
-      const publishSyncSpec = (payload: GameState) => {
-        if (!client) return;
-        try { client.publish(`seep_game_${room}_spec`, syncEnvelope(payload)); } catch (e) { console.error('publishSyncSpec error:', e); }
-      };
-      const rebroadcast = (players: Player[], spectators: Spectator[]) => {
-        const snapshot = { ...s, players, spectators };
-        publishSyncMain(snapshot);
-        publishSyncSpec(redactStateForSpectators(snapshot));
-      };
-
+      if (!s.roomId || !data || typeof data !== 'object') return;
+      peerLastSeenRef.current.set(senderPeerId, Date.now());
+      const reply = (message: unknown) => sendToPeer(senderPeerId, message);
+      const commit = (action: Action) => flushSync(() => dispatch(action));
       if (data.type === 'PLAYER_JOINED') {
-        const { name, peerId } = data.payload;
-        if (!name || !peerId) return;
+        const name = typeof data.payload?.name === 'string' ? data.payload.name.trim().slice(0, 40) : '';
+        if (!name) return;
+        const peerId = senderPeerId;
         const specs = s.spectators ?? [];
-
-        // 1. Reconnection by peerId — same identity returning. Honoured at any
-        //    phase, regardless of name (so renames during an active session
-        //    don't lock a player out).
-        const reconPlayerIdx = s.players.findIndex(p => p.peerId === peerId && p.isHuman);
-        if (reconPlayerIdx !== -1) {
-          const np = [...s.players];
-          np[reconPlayerIdx] = { ...np[reconPlayerIdx], isOnline: true };
-          dispatch({ type: 'UPDATE_PLAYERS', payload: np });
-          publishMain({ type: 'JOIN_ACCEPTED', peerId, role: 'player', playerIndex: reconPlayerIdx });
-          rebroadcast(np, specs);
+        const existing = s.players.findIndex(p => p.peerId === peerId && p.isHuman);
+        if (existing !== -1) {
+          const players = s.players.map((p, index) => index === existing ? { ...p, isOnline: true } : p);
+          commit({ type: 'UPDATE_PLAYERS', payload: players });
+          await reply({ type: 'JOIN_ACCEPTED', peerId, role: 'player', playerIndex: existing });
+          await broadcastState({ ...s, players });
           return;
         }
         if (specs.some(sp => sp.peerId === peerId)) {
-          publishMain({ type: 'JOIN_ACCEPTED', peerId, role: 'spectator' });
-          rebroadcast(s.players, specs);
+          await reply({ type: 'JOIN_ACCEPTED', peerId, role: 'spectator' });
+          await broadcastState(s);
           return;
         }
-
-        // 2. Name uniqueness — covers both seated humans and spectators.
-        const nameTaken =
-          s.players.some(p => p.isHuman && p.name === name)
-          || specs.some(sp => sp.name === name);
-        if (nameTaken) {
-          publishMain({ type: 'JOIN_REJECTED', peerId, reason: 'NAME_TAKEN' });
+        if (s.players.some(p => p.isHuman && p.name === name) || specs.some(sp => sp.name === name)) {
+          await reply({ type: 'JOIN_REJECTED', peerId, reason: 'NAME_TAKEN' });
           return;
         }
-
-        // 3. Lobby with an empty slot → seat as player.
         if (s.gamePhase === 'LOBBY') {
-          const slot = s.players.findIndex((p, i) => i !== 0 && p.name === EMPTY_SLOT_NAME);
-          if (slot !== -1) {
-            const np = [...s.players];
-            np[slot] = { ...np[slot], name, isHuman: true, peerId, isOnline: true };
-            dispatch({ type: 'UPDATE_PLAYERS', payload: np });
-            publishMain({ type: 'JOIN_ACCEPTED', peerId, role: 'player', playerIndex: slot });
-            rebroadcast(np, specs);
-            return;
-          }
-          publishMain({ type: 'JOIN_REJECTED', peerId, reason: 'LOBBY_FULL' });
+          const slot = s.players.findIndex((p, index) => index !== 0 && p.name === EMPTY_SLOT_NAME);
+          if (slot === -1) { await reply({ type: 'JOIN_REJECTED', peerId, reason: 'LOBBY_FULL' }); return; }
+          const players = s.players.map((p, index) => index === slot ? { ...p, name, isHuman: true, peerId, isOnline: true } : p);
+          commit({ type: 'UPDATE_PLAYERS', payload: players });
+          await reply({ type: 'JOIN_ACCEPTED', peerId, role: 'player', playerIndex: slot });
+          await broadcastState({ ...s, players });
           return;
         }
-
-        // 4. Game in progress, room full / no rejoin path → spectator.
-        const newSpec: Spectator = { name, peerId };
-        const nextSpecs = [...specs, newSpec];
-        dispatch({ type: 'ADD_SPECTATOR', payload: newSpec });
-        publishMain({ type: 'JOIN_ACCEPTED', peerId, role: 'spectator' });
-        rebroadcast(s.players, nextSpecs);
-        // Spectator subscribes to _spec asynchronously after receiving
-        // JOIN_ACCEPTED — re-push the redacted state shortly after.
-        setTimeout(() => {
-          publishSyncSpec(redactStateForSpectators(stateRef.current));
-        }, 400);
+        const spectator: Spectator = { name, peerId };
+        commit({ type: 'ADD_SPECTATOR', payload: spectator });
+        await reply({ type: 'JOIN_ACCEPTED', peerId, role: 'spectator' });
+        await broadcastState({ ...s, spectators: [...specs, spectator] });
         return;
       }
-
-      if (data.type === 'CLIENT_ACTION') {
-        const { payload: action, originatorPeerId } = data;
-        if (!originatorPeerId || !action || typeof action.type !== 'string') return;
-        const sender = s.players.find(p => p.peerId === originatorPeerId && p.isHuman);
-        if (!sender) return;
-        if (!CLIENT_ALLOWED_ACTIONS.has(action.type)) return;
-        const declaredIdx = action?.payload?.playerIndex;
-        if (typeof declaredIdx === 'number' && declaredIdx !== sender.id) return;
-        dispatch(action);
+      if (data.type === 'PRESENCE') {
+        const player = s.players.find(p => p.peerId === senderPeerId && p.isHuman);
+        if (player && !player.isOnline) commit({ type: 'UPDATE_PLAYERS', payload: s.players.map(p => p.id === player.id ? { ...p, isOnline: true } : p) });
+        if (player || s.spectators.some(p => p.peerId === senderPeerId)) await reply({ type: 'PRESENCE_ACK' });
         return;
       }
-
-      if (data.type === 'PLAYER_OFFLINE') {
-        const { peerId } = data.payload;
-        const specs = s.spectators ?? [];
-        if (specs.some(sp => sp.peerId === peerId)) {
-          dispatch({ type: 'REMOVE_SPECTATOR', payload: { peerId } });
-          rebroadcast(s.players, specs.filter(sp => sp.peerId !== peerId));
+      if (data.type === 'CLIENT_ACTION' || data.type === 'MOVE_ANNOUNCE') {
+        const candidate = data.type === 'MOVE_ANNOUNCE' ? { type: 'PLAY_MOVE', payload: data.payload } : data.payload;
+        const action = sanitizeClientAction(s, senderPeerId, candidate);
+        if (!action) { await sendToPeer(senderPeerId, syncEnvelope(redactStateForSeat(s, s.players.find(p => p.peerId === senderPeerId)?.id))); return; }
+        if (action.type === 'PLAY_MOVE') {
+          if (isOrchestratingRef.current) return;
+          await broadcastMessage({ type: 'MOVE_ANNOUNCE', payload: { ...action.payload, playedCard: s.players[action.payload.playerIndex].hand.find(c => c.id === action.payload.cardId) }, originatorPeerId: senderPeerId });
+          await executeOrchestratedMoveRef.current(action.payload, payload => dispatch({ type: 'PLAY_MOVE', payload }));
+        } else commit(action);
+        return;
+      }
+      if (data.type === 'PLAYER_OFFLINE' || data.type === 'PLAYER_LEAVE') {
+        if (s.spectators.some(sp => sp.peerId === senderPeerId)) {
+          commit({ type: 'REMOVE_SPECTATOR', payload: { peerId: senderPeerId } });
           return;
         }
-        dispatch({ type: 'SET_PLAYER_OFFLINE', payload: { peerId } });
-        return;
-      }
-
-      if (data.type === 'PLAYER_LEAVE') {
-        const { peerId } = data.payload;
-        const specs = s.spectators ?? [];
-        if (specs.some(sp => sp.peerId === peerId)) {
-          dispatch({ type: 'REMOVE_SPECTATOR', payload: { peerId } });
-          rebroadcast(s.players, specs.filter(sp => sp.peerId !== peerId));
-          return;
-        }
-        if (s.gamePhase !== 'LOBBY') return;
-        const idx = s.players.findIndex(p => p.peerId === peerId);
-        if (idx <= 0) return;
-        const np = [...s.players];
-        np[idx] = makeEmptyPlayer(idx, EMPTY_SLOT_NAME, false);
-        dispatch({ type: 'UPDATE_PLAYERS', payload: np });
-        rebroadcast(np, specs);
+        const index = s.players.findIndex(p => p.peerId === senderPeerId && p.isHuman);
+        if (index <= 0) return;
+        if (data.type === 'PLAYER_LEAVE' && s.gamePhase === 'LOBBY') {
+          commit({ type: 'UPDATE_PLAYERS', payload: s.players.map((p, seat) => seat === index ? makeEmptyPlayer(seat, EMPTY_SLOT_NAME, false) : p) });
+        } else commit({ type: 'SET_PLAYER_OFFLINE', payload: { peerId: senderPeerId } });
       }
     };
-  }, []);
+  });
 
-  const initHostWithRef = (resume?: Extract<SavedSession, { role: 'host' }>) => {
-    setIsMultiplayer(true);
-    setIsHost(true);
-    setMyIndex(0);
-    setIsDisconnected(false);
-
-    const roomId = resume?.roomId ?? Math.random().toString(36).substring(2, 6).toUpperCase();
-    setPeerId(roomId);
-    if (!resume) clearSession();
-
-    hostInitializedRef.current = false;
-    hostRoomIdRef.current = roomId;
-    // Fresh identity for this hosting session. Resuming reuses the room code,
-    // so this is the only thing that distinguishes us from an older tab still
-    // sitting on the same room.
-    hostBootIdRef.current = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    hostBootTsRef.current = Date.now();
-    syncSeqRef.current = 0;
-
-    teardownClient();
-    const client = mqtt.connect(MQTT_BROKER);
-    mqttClientRef.current = client;
-    const isCurrent = () => mqttClientRef.current === client;
-
-    client.on('connect', () => {
-      if (!isCurrent()) return;
-      console.log('🟩 HOST: Node connected natively to MQTT Broker!');
-      setIsDisconnected(false);
-      // Subscribe to BOTH the table topic (players) and the spectator topic
-      // (so spectators can publish PLAYER_LEAVE/PLAYER_OFFLINE there too).
-      client.subscribe([`seep_game_${roomId}`, `seep_game_${roomId}_spec`], (err) => {
-        if (err) { console.error('🟩 HOST subscribe error:', err); return; }
-        // First connect only: seed state. Later reconnects must not reset it.
-        if (!hostInitializedRef.current) {
-          hostInitializedRef.current = true;
-          if (resume) {
-            dispatch({ type: 'SET_GAME_STATE', payload: resume.state });
-          } else {
-            dispatch({ type: 'INIT_LOBBY', payload: { isHost: true, roomId, hostName: playerName || 'You (Host)', allowFragileHouses: fragileHouses } });
-            dispatch({
-              type: 'UPDATE_PLAYERS',
-              payload: [
-                makeEmptyPlayer(0, playerName || 'You (Host)', true, roomId),
-                makeEmptyPlayer(1, EMPTY_SLOT_NAME, false),
-                makeEmptyPlayer(2, EMPTY_SLOT_NAME, false),
-                makeEmptyPlayer(3, EMPTY_SLOT_NAME, false),
-              ],
-            });
-          }
-        } else {
-          // Reconnect — rebroadcast current state so any clients that lost
-          // sync while we were away catch up immediately.
-          try {
-            const snapshot = stateRef.current;
-            client.publish(`seep_game_${roomId}`, syncEnvelope(snapshot));
-            client.publish(`seep_game_${roomId}_spec`, syncEnvelope(redactStateForSpectators(snapshot)));
-          } catch (e) { console.error('🟩 HOST rebroadcast error:', e); }
-        }
+  const initHostWithRef = async (resume?: Extract<SavedSession, { role: 'host' }>) => {
+    try {
+      const identity = await ensureIdentity();
+      // Old plaintext sessions have no provable seat identities. Keep their
+      // saved snapshot intact; do not expose it on the new secure protocol.
+      if (resume && resume.state.players[0]?.peerId !== identity.peerId) {
+        setJoinError('This saved room predates secure invitations. Its saved game is preserved; start a new room to play online.');
+        return;
+      }
+      teardownClient();
+      const roomId = resume?.roomId ?? Array.from(crypto.getRandomValues(new Uint8Array(4)), n => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'[n % 36]).join('');
+      const invite = makeInvite(roomId, identity.publicKey);
+      inviteCodeRef.current = invite;
+      setInviteCode(invite);
+      setPeerId(identity.peerId);
+      peerIdRef.current = identity.peerId;
+      setIsMultiplayer(true); setIsHost(true); setMyIndex(0); setIsDisconnected(false); setJoinError(null);
+      if (!resume) clearSession();
+      hostInitializedRef.current = false;
+      hostRoomIdRef.current = roomId;
+      hostBootIdRef.current = crypto.randomUUID();
+      hostBootTsRef.current = Date.now();
+      syncSeqRef.current = 0;
+      hostTransportRef.current = createHostTransport(identity, roomId);
+      peerLastSeenRef.current.clear();
+      const client = mqtt.connect(MQTT_BROKER);
+      mqttClientRef.current = client;
+      const isCurrent = () => mqttClientRef.current === client;
+      client.on('connect', () => {
+        if (!isCurrent()) return;
+        setIsDisconnected(false);
+        client.subscribe(`seep_game_${roomId}`, err => {
+          if (err || !isCurrent()) return;
+          if (!hostInitializedRef.current) {
+            hostInitializedRef.current = true;
+            if (resume) dispatch({ type: 'SET_GAME_STATE', payload: { ...resume.state, players: resume.state.players.map(p => p.isHuman && p.id !== 0 ? { ...p, isOnline: false } : p) } });
+            else {
+              dispatch({ type: 'INIT_LOBBY', payload: { isHost: true, roomId, hostName: playerName || 'You (Host)', allowFragileHouses: fragileHouses } });
+              dispatch({ type: 'UPDATE_PLAYERS', payload: [makeEmptyPlayer(0, playerName || 'You (Host)', true, identity.peerId), ...[1, 2, 3].map(i => makeEmptyPlayer(i, EMPTY_SLOT_NAME, false))] });
+            }
+          } else void broadcastState(stateRef.current);
+        });
       });
-    });
-
-    client.on('message', (topic, message) => {
-      if (!isCurrent()) return;
-      try {
-        const raw = message.toString();
-        const parsed = JSON.parse(raw);
-
-        // The audience topic is a one-way mirror we write to; the only inbound
-        // traffic we accept from it is spectator presence. Everything else on
-        // it is our own publish echoing back (the broker delivers to
-        // subscribers regardless of who published), and acting on that echo
-        // re-forwards it — an unbounded loop that replays one move forever.
-        if (topic === `seep_game_${roomId}_spec`
-            && parsed.type !== 'PLAYER_OFFLINE' && parsed.type !== 'PLAYER_LEAVE') return;
-
-        if (parsed.type === 'SYNC_STATE') return;
-        if (parsed.type === 'JOIN_ACCEPTED' || parsed.type === 'JOIN_REJECTED') return;
-        if (parsed.type === 'MOVE_ANNOUNCE' && parsed.originatorPeerId === roomId) return;
-
-        console.log('🟩 HOST RECEIVED DATA:', parsed?.type || 'UNKNOWN');
-
-        if (parsed.type === 'MOVE_ANNOUNCE') {
-          // Validate the originator actually owns the slot they claim.
-          const claimedIdx = parsed.payload?.playerIndex;
-          const seated = stateRef.current.players[claimedIdx];
-          if (!seated || seated.peerId !== parsed.originatorPeerId) return;
-          // Forward to the spectator topic so watchers see the play animation.
-          try { client.publish(`seep_game_${roomId}_spec`, raw); } catch (e) { console.error('MOVE_ANNOUNCE spec forward error:', e); }
-          executeOrchestratedMove(parsed.payload, (p) => {
-            dispatch({ type: 'PLAY_MOVE', payload: p });
-          });
-          return;
-        }
-
-        if (
-          parsed.type === 'PLAYER_JOINED' ||
-          parsed.type === 'CLIENT_ACTION' ||
-          parsed.type === 'PLAYER_OFFLINE' ||
-          parsed.type === 'PLAYER_LEAVE'
-        ) {
-          handleDataRef.current(parsed);
-        }
-      } catch(e) { console.error('Host JSON Parse Error:', e); }
-    });
-
-    client.on('close', () => {
-      if (!isCurrent()) return;
-      console.warn('🟩 HOST: MQTT Connection dropped.');
-      setIsDisconnected(true);
-    });
+      let inbound = Promise.resolve();
+      client.on('message', (_topic, message) => {
+        inbound = inbound.then(async () => {
+          if (!isCurrent() || !hostTransportRef.current) return;
+          try {
+            const verified = await hostTransportRef.current.receive(JSON.parse(message.toString()));
+            if (!isCurrent()) return;
+            if (verified.reply) publishWire(verified.reply);
+            if (verified.message) await handleDataRef.current(verified.message.payload, verified.message.peerId);
+          } catch { /* malformed or unauthenticated broker traffic */ }
+        }).catch(error => console.error('Host message failed:', error));
+      });
+      client.on('close', () => { if (isCurrent()) setIsDisconnected(true); });
+    } catch (error) { setJoinError('Secure room setup failed. Please use a browser with WebCrypto support.'); console.error('Host setup failed:', error); }
   };
 
-  const joinGame = (resume?: Extract<SavedSession, { role: 'client' }>) => {
-    const roomId = (resume?.roomId ?? joinId).toUpperCase();
-    const name = resume?.playerName ?? playerName;
-    if (!roomId) return;
-    if (resume && !joinId) setJoinId(roomId);
-    setIsMultiplayer(true);
-    setIsHost(false);
-    setIsDisconnected(false);
-    setIsSpectator(false);
-    setJoinError(null);
-
-    const myPeerId = resume?.myPeerId ?? Math.random().toString(36).substring(2, 9);
-    setPeerId(myPeerId);
-
-    const displayName = name || `Player ${myPeerId.substring(0, 4)}`;
-    // Don't persist the session yet — the lobby-save effect handles it once
-    // the host actually starts the round, so a leaver in lobby has nothing
-    // to resume on next visit.
-    clientRejoinRef.current = { roomId, name: displayName, myPeerId };
-
-    teardownClient();
-    const client = mqtt.connect(MQTT_BROKER, {
-      will: {
-        topic: `seep_game_${roomId}`,
-        payload: JSON.stringify({ type: 'PLAYER_OFFLINE', payload: { peerId: myPeerId } }),
-        qos: 0,
-        retain: false
+  const joinGame = async (resume?: Extract<SavedSession, { role: 'client' }>) => {
+    const invitation = parseInvite(resume?.roomId ?? joinId);
+    if (!invitation) { setJoinError('Paste the complete invitation copied by the host. A room ID alone cannot verify the host.'); return; }
+    try {
+      const identity = await ensureIdentity();
+      if (resume && resume.myPeerId !== identity.peerId) {
+        setJoinError('This saved seat predates secure invitations. Its saved session is preserved; join a new room with a complete invitation.');
+        return;
       }
-    });
-    mqttClientRef.current = client;
-    const isCurrent = () => mqttClientRef.current === client;
-
-    // Tracks the role the host assigns us. Until the handshake completes we
-    // ignore any state messages — that's the fix for the rendering hole where
-    // an unconfirmed peer would render as the default `myIndex = 0` (host).
-    let confirmedRole: 'player' | 'spectator' | null = null;
-
-    // Which host session we're following. Room codes get reused (resume keeps
-    // the old code, and the code space is small on a shared public broker), so
-    // more than one host can legitimately be publishing to this topic: a stale
-    // tab that just woke up, or an unrelated game that drew the same code. We
-    // follow one boot at a time and only switch to a host that booted later,
-    // which is what stops an old snapshot from rewinding the table.
-    let hostBootId: string | null = null;
-    let hostBootTs = 0;
-    let lastSyncSeq = 0;
-
-    client.on('connect', () => {
-      if (!isCurrent()) return;
-      console.log('🟦 CLIENT: Connection fully OPEN to Cloud Room:', roomId);
-      setIsDisconnected(false);
-
-      // Wait for SUBACK before publishing PLAYER_JOINED, otherwise the host's
-      // SYNC_STATE response can be routed before our subscription is registered
-      // (common on mobile reconnect after screen wake).
-      client.subscribe(`seep_game_${roomId}`, (err) => {
-        if (err) {
-          console.error('🟦 CLIENT subscribe error:', err);
-          return;
-        }
-        const joinPayload = { type: 'PLAYER_JOINED', payload: { name: displayName, peerId: myPeerId } };
-        console.log('🟦 CLIENT SENDING:', joinPayload.type);
-        client.publish(`seep_game_${roomId}`, JSON.stringify(joinPayload));
+      teardownClient();
+      const { roomId, hostPublicKey } = invitation;
+      const invite = makeInvite(roomId, hostPublicKey);
+      inviteCodeRef.current = invite; setInviteCode(invite); setJoinId(invite);
+      const displayName = (resume?.playerName ?? playerName) || `Player ${identity.peerId.slice(0, 4)}`;
+      setPeerId(identity.peerId); peerIdRef.current = identity.peerId;
+      setIsMultiplayer(true); setIsHost(false); setIsDisconnected(true); setIsSpectator(false); setJoinError(null);
+      hostRoomIdRef.current = roomId;
+      clientRejoinRef.current = { roomId, name: displayName, myPeerId: identity.peerId };
+      clientTransportRef.current = createClientTransport(identity, roomId, hostPublicKey);
+      const client = mqtt.connect(MQTT_BROKER);
+      mqttClientRef.current = client;
+      const isCurrent = () => mqttClientRef.current === client;
+      let confirmedRole: 'player' | 'spectator' | null = null;
+      let hostBootId: string | null = null;
+      let hostBootTs = 0;
+      let lastSyncSeq = 0;
+      client.on('connect', () => {
+        if (!isCurrent()) return;
+        confirmedRole = null;
+        setIsDisconnected(true);
+        client.subscribe(`seep_game_${roomId}`, async err => {
+          if (err || !isCurrent() || !clientTransportRef.current) return;
+          lastHandshakeRef.current = Date.now();
+          try { publishWire(await clientTransportRef.current.hello()); } catch { setIsDisconnected(true); }
+        });
       });
-    });
-
-    client.on('message', (topic, message) => {
-      if (!isCurrent()) return;
-      try {
-        const data = JSON.parse(message.toString());
-
-        if (data.type === 'JOIN_REJECTED' && data.peerId === myPeerId) {
-          const reason = data.reason === 'NAME_TAKEN'
-            ? `A player with that name already exists in this room.`
-            : data.reason === 'LOBBY_FULL'
-              ? `This room is full.`
-              : `Unable to join this room.`;
-          setJoinError(reason);
-          clearSession();
-          clientRejoinRef.current = null;
-          mqttClientRef.current = null;
-          setIsMultiplayer(false);
-          setIsHost(false);
-          setIsSpectator(false);
-          try { client.end(true); } catch {}
-          return;
-        }
-
-        if (data.type === 'JOIN_ACCEPTED' && data.peerId === myPeerId) {
-          confirmedRole = data.role;
-          if (data.role === 'spectator') {
-            setIsSpectator(true);
-            client.unsubscribe(`seep_game_${roomId}`);
-            client.subscribe(`seep_game_${roomId}_spec`, (err) => {
-              if (err) console.error('🟦 CLIENT spec subscribe error:', err);
-            });
-          } else if (typeof data.playerIndex === 'number') {
-            setMyIndex(data.playerIndex);
-          }
-          return;
-        }
-
-        // Pre-handshake messages must not be applied — closing the rendering
-        // hole at the source.
-        if (!confirmedRole) return;
-
-        if (data.type === 'SYNC_STATE') {
-          // Unstamped snapshots come from a build that predates host identity —
-          // treat them as untrusted rather than letting them overwrite the table.
-          if (typeof data.hostBootId !== 'string' || !data.hostBootId
-              || typeof data.hostBootTs !== 'number' || typeof data.seq !== 'number') return;
-          if (hostBootId === null || data.hostBootTs > hostBootTs) {
-            // First host we've heard from, or one that booted more recently —
-            // adopt it and restart sequence tracking.
-            hostBootId = data.hostBootId;
-            hostBootTs = data.hostBootTs;
-            lastSyncSeq = 0;
-          } else if (data.hostBootId !== hostBootId) {
-            return; // an older host session — ignore it entirely
-          }
-          if (data.seq <= lastSyncSeq) return; // stale or replayed snapshot
-          lastSyncSeq = data.seq;
-
-          console.log(`🟦 CLIENT RECEIVED DATA: [SYNC_STATE] | Phase: ${data?.payload?.gamePhase || 'N/A'}`);
-          const newState = data.payload as GameState;
-          if (isOrchestratingRef.current) {
-            pendingSyncStateRef.current = newState;
+      let inbound = Promise.resolve();
+      client.on('message', (_topic, message) => {
+        inbound = inbound.then(async () => {
+          if (!isCurrent() || !clientTransportRef.current) return;
+          const verified = await clientTransportRef.current.receive(JSON.parse(message.toString()));
+          if (!isCurrent()) return;
+          if (verified.ready || verified.message) lastHostSeenRef.current = Date.now();
+          if (verified.ready) {
+            hostBootId = null; hostBootTs = 0; lastSyncSeq = 0;
+            await sendToHost({ type: 'PLAYER_JOINED', payload: { name: displayName } });
             return;
           }
-          if (confirmedRole === 'player') {
-            const me = newState.players.find(p => p.peerId === myPeerId);
-            if (!me) return;
-            setMyIndex(me.id);
+          const data = verified.message?.payload;
+          if (!data || typeof data !== 'object') return;
+          if (data.type === 'JOIN_REJECTED') {
+            setJoinError(data.reason === 'NAME_TAKEN' ? 'A player with that name is already in this room.' : 'This room is full.');
+            teardownClient(); setIsMultiplayer(false); setIsSpectator(false); clientRejoinRef.current = null;
+            return;
           }
-          dispatch({ type: 'SET_GAME_STATE', payload: newState });
-        } else if (data.type === 'MOVE_ANNOUNCE') {
-          if (data.originatorPeerId === myPeerId) return;
-          // Verify the originator owns the slot they claim to play from.
-          const claimedIdx = data.payload?.playerIndex;
-          const seated = stateRef.current.players[claimedIdx];
-          if (!seated || seated.peerId !== data.originatorPeerId) return;
-          executeOrchestratedMove(data.payload, (p) => {
-            dispatch({ type: 'PLAY_MOVE', payload: p });
-          });
-        }
-      } catch(e) { console.error('Client JSON Parse Error:', e); }
-    });
-
-    client.on('close', () => {
-      if (!isCurrent()) return;
-      console.warn('🟦 CLIENT: MQTT Connection dropped.');
-      setIsDisconnected(true);
-    });
+          if (data.type === 'JOIN_ACCEPTED') {
+            if (data.role !== 'player' && data.role !== 'spectator') return;
+            confirmedRole = data.role;
+            setIsSpectator(data.role === 'spectator');
+            if (data.role === 'player' && Number.isInteger(data.playerIndex)) setMyIndex(data.playerIndex);
+            return;
+          }
+          if (data.type === 'PRESENCE_ACK') { setIsDisconnected(false); return; }
+          if (!confirmedRole) return;
+          if (data.type === 'SYNC_STATE') {
+            if (typeof data.hostBootId !== 'string' || typeof data.hostBootTs !== 'number' || typeof data.seq !== 'number') return;
+            if (hostBootId === null || data.hostBootTs > hostBootTs) {
+              hostBootId = data.hostBootId; hostBootTs = data.hostBootTs; lastSyncSeq = 0;
+            } else if (data.hostBootId !== hostBootId) return;
+            if (data.seq <= lastSyncSeq) return;
+            lastSyncSeq = data.seq;
+            setIsDisconnected(false);
+            const next = data.payload as GameState;
+            if (confirmedRole === 'player') {
+              const me = next.players.find(p => p.peerId === identity.peerId);
+              if (!me) return;
+              setMyIndex(me.id);
+            }
+            if (isOrchestratingRef.current) pendingSyncStateRef.current = next;
+            else dispatch({ type: 'SET_GAME_STATE', payload: next });
+          } else if (data.type === 'MOVE_ANNOUNCE' && data.originatorPeerId !== identity.peerId) {
+            const next = revealPlayedCard(stateRef.current, data.payload);
+            stateRef.current = next;
+            flushSync(() => dispatch({ type: 'SET_GAME_STATE', payload: next }));
+            void executeOrchestratedMoveRef.current(data.payload, payload => dispatch({ type: 'PLAY_MOVE', payload }));
+          }
+        }).catch(() => { /* malformed or unauthenticated broker traffic */ });
+      });
+      client.on('close', () => { if (isCurrent()) setIsDisconnected(true); });
+    } catch (error) { setJoinError('Secure connection setup failed. Please use a browser with WebCrypto support.'); console.error('Join setup failed:', error); }
   };
+
+  // Signed heartbeats replace spoofable plaintext MQTT wills. A returning
+  // player reauthenticates and rejoins its existing fingerprint-bound seat.
+  useEffect(() => {
+    if (!isMultiplayer) return;
+    const timer = window.setInterval(() => {
+      if (isHost) {
+        const now = Date.now();
+        for (const player of stateRef.current.players) {
+          if (player.isHuman && player.id !== 0 && player.isOnline && player.peerId && now - (peerLastSeenRef.current.get(player.peerId) ?? now) > 90_000) {
+            dispatch({ type: 'SET_PLAYER_OFFLINE', payload: { peerId: player.peerId } });
+          }
+        }
+      } else if (mqttClientRef.current?.connected) {
+        const now = Date.now();
+        const transport = clientTransportRef.current;
+        if (transport && now - lastHostSeenRef.current > 45_000 && now - lastHandshakeRef.current > 30_000) {
+          setIsDisconnected(true);
+          lastHandshakeRef.current = now;
+          void transport.hello().then(publishWire).catch(() => {});
+        } else void sendToHost({ type: 'PRESENCE' });
+      }
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [isMultiplayer, isHost]);
 
   // ── Auto-scroll game log ──
   useEffect(() => { logEndRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [state.gameLog]);
@@ -846,17 +726,15 @@ export default function App() {
     }
   };
 
+  executeOrchestratedMoveRef.current = executeOrchestratedMove;
+
   const publishMoveAnnounce = (actionPayload: any) => {
-    const client = mqttClientRef.current;
-    if (!client) return;
-    const roomId = state.roomId || joinId;
-    if (!roomId) return;
-    try {
-      client.publish(
-        `seep_game_${roomId}`,
-        JSON.stringify({ type: 'MOVE_ANNOUNCE', payload: actionPayload, originatorPeerId: peerIdRef.current })
-      );
-    } catch (e) { console.error('publishMoveAnnounce error:', e); }
+    if (!mqttClientRef.current) return;
+    if (isHost) {
+      if (!isLegalMove(stateRef.current, actionPayload)) return;
+      const playedCard = stateRef.current.players[actionPayload.playerIndex].hand.find(c => c.id === actionPayload.cardId);
+      void broadcastMessage({ type: 'MOVE_ANNOUNCE', payload: { ...actionPayload, playedCard }, originatorPeerId: peerIdRef.current });
+    } else void sendToHost({ type: 'MOVE_ANNOUNCE', payload: actionPayload });
   };
 
   // ── AI engine trigger ──
@@ -1127,16 +1005,12 @@ export default function App() {
     }
     // Spectators have no action surface — block defensively.
     if (isSpectator) return;
-    if (action.type !== 'START_ROUND') {
+    if (isMultiplayer && !clientTransportRef.current?.ready) return;
+    if (action.type !== 'START_ROUND' && action.type !== 'BID') {
       dispatch(action);
     }
     if (mqttClientRef.current) {
-      // Sign every CLIENT_ACTION with our peerId so the host can verify the
-      // sender actually owns the slot they're acting from.
-      mqttClientRef.current.publish(
-        `seep_game_${state.roomId || joinId}`,
-        JSON.stringify({ type: 'CLIENT_ACTION', payload: action, originatorPeerId: peerIdRef.current })
-      );
+      void sendToHost({ type: 'CLIENT_ACTION', payload: action });
     }
   };
 
@@ -1164,12 +1038,13 @@ export default function App() {
   };
 
   // ── Human move execution ──
-  const executeAction = (type: 'CAPTURE' | 'THROW' | 'BUILD') => {
-    if (!selectedCardId) return;
+  const executeAction = (type: 'CAPTURE' | 'THROW' | 'BUILD', requestedBuildRank?: number) => {
+    if (!selectedCardId || isOrchestratingRef.current || isDisconnected || (isMultiplayer && !isHost && !clientTransportRef.current?.ready)) return;
     const handCard = state.players[myIndex].hand.find(c => c.id === selectedCardId);
-    const buildRank = type === 'BUILD' && handCard
-      ? getActions().buildTarget
-      : undefined;
+    const actions = getActions();
+    if ((type === 'THROW' && !actions.canThrow) || (type === 'CAPTURE' && !actions.canCapture) || (type === 'BUILD' && !actions.canBuild)) return;
+    const buildRank = type === 'BUILD' && handCard ? requestedBuildRank ?? actions.buildTarget : undefined;
+    if (type === 'BUILD' && !actions.buildTargets.includes(buildRank!)) return;
 
     const actionPayload = {
       playerIndex: myIndex,
@@ -1222,6 +1097,7 @@ export default function App() {
     const noActions = {
       canThrow: false, canCapture: false, canBuild: false,
       buildTarget: undefined as number | undefined,
+      buildTargets: [] as number[],
       reasons: noReasons,
     };
     if (!state.players[myIndex]) return { ...noActions, reasons: { throw: 'Waiting for player', capture: 'Waiting for player', build: 'Waiting for player' } };
@@ -1250,7 +1126,7 @@ export default function App() {
     let canThrow = floorSelected.length === 0 && housesSelected.length === 0;
     if (!canThrow) reasons.throw = 'Deselect floor items to throw';
     if (canThrow) {
-      if (canCaptureWithRank(state.floor, handCard.rank) || state.houses.some(h => h.rank === handCard.rank)) {
+      if (canCaptureFromFloor(state.floor, state.houses, handCard.rank, state.allowFragileHouses)) {
         canThrow = false;
         reasons.throw = `This ${handLabel} can capture something on the floor`;
       }
@@ -1314,74 +1190,22 @@ export default function App() {
     }
 
     // ── Build Validation ──
-    const potentialCardsForBuild = [handCard, ...floorSelected];
-    housesSelected.forEach(h => potentialCardsForBuild.push(...h.cards));
-    const totalPotentialSum = potentialCardsForBuild.reduce((s, c) => s + c.rank, 0);
-
-    let canBuild = false;
-    let computedBuildTarget: number | undefined = undefined;
-
-    if (floorSelected.length === 0 && housesSelected.length === 0) {
-      reasons.build = 'Select floor cards and/or houses to build with';
-    } else {
-      let lastFailure: string | undefined;
-      for (let R = MIN_HOUSE_RANK; R <= MAX_HOUSE_RANK; R++) {
-        const rLabel = getRankLabel(R);
-        if (housesSelected.some(h => h.isCemented && h.rank !== R)) {
-          lastFailure = "You can't break a cemented house of a different rank";
-          continue;
-        }
-        if (!(totalPotentialSum % R === 0 && canPerfectlyPartition(potentialCardsForBuild, R))) {
-          continue;
-        }
-        const hasTargetInHand = state.players[myIndex].hand.filter(c => c.id !== handCard.id).some(c => c.rank === R);
-        const myTeam = state.players[myIndex].team;
-        const partnerOwnedExistingTargetHouse = housesSelected.some(h =>
-           h.rank === R &&
-           h.ownerIndices.some(idx => idx !== myIndex && state.players[idx].team === myTeam)
-        );
-        if (!hasTargetInHand && !partnerOwnedExistingTargetHouse) {
-          lastFailure = `You need a ${rLabel} in hand (or a partner-owned House of ${rLabel}) to build ${rLabel}`;
-          continue;
-        }
-        const sameRankHouseLeft = unselectedHouses.some((h: House) => h.rank === R);
-        let greedyOk: boolean;
-        if (state.allowFragileHouses) {
-          const unselectedUncementedDiffRank = unselectedHouses.filter((h: House) => !h.isCemented && h.rank !== R);
-          const simulated = [...unselectedFloor, ...unselectedUncementedDiffRank.map((h: House) => ({ id: h.id, rank: h.rank } as Card))];
-          greedyOk = !sameRankHouseLeft && !canCaptureWithRank(simulated, R);
-        } else {
-          greedyOk = !sameRankHouseLeft && !canCaptureWithRank(unselectedFloor, R);
-        }
-        if (!greedyOk) {
-          lastFailure = sameRankHouseLeft
-            ? `You must also absorb the other House of ${rLabel} on the floor`
-            : `You must also absorb every group of ${rLabel} left on the floor`;
-          continue;
-        }
-        canBuild = true;
-        computedBuildTarget = R;
-        break;
-      }
-      if (!canBuild) {
-        reasons.build = lastFailure ?? `Selection doesn't form a valid house (9–${getRankLabel(MAX_HOUSE_RANK)})`;
-      }
-    }
-    if (canBuild && lastCardReservedForOwnedHouse) {
-      canBuild = false;
-      reasons.build = reservedReason;
-    }
-    const buildTarget = computedBuildTarget;
+    const isFirstTurn = state.currentTurn === state.bidderIndex
+      && (state.undealtCount ?? state.deck.length) > 0;
+    const buildOptions = getBuildOptions({
+      hand: state.players[myIndex].hand, card: handCard, floor: state.floor, houses: state.houses,
+      selectedFloor: floorSelected, selectedHouses: housesSelected, myIndex, players: state.players,
+      allowFragileHouses: state.allowFragileHouses,
+      requiredRank: isFirstTurn && state.bidRank ? state.bidRank : undefined,
+    });
+    const buildTargets = buildOptions.ranks;
+    const canBuild = buildTargets.length > 0;
+    const buildTarget = buildTargets[0];
+    if (!canBuild) reasons.build = buildOptions.reason;
 
     // ── First-turn constraint ──
-    const isFirstTurn = state.currentTurn === state.bidderIndex
-      && state.deck.length > 0;
     if (isFirstTurn && state.bidRank) {
       const bidLabel = getRankLabel(state.bidRank);
-      if (canBuild && buildTarget !== state.bidRank) {
-        canBuild = false;
-        reasons.build = `Build must target your bid (${bidLabel}) on the first turn`;
-      }
       if (canCapture && handCard.rank !== state.bidRank) {
         canCapture = false;
         reasons.capture = `Only the bid card (${bidLabel}) can capture on the first turn`;
@@ -1392,10 +1216,10 @@ export default function App() {
       }
     }
 
-    return { canThrow, canCapture, canBuild, buildTarget, reasons };
+    return { canThrow, canCapture, canBuild, buildTarget, buildTargets, reasons };
   };
 
-  const { canThrow, canCapture, canBuild, buildTarget, reasons: actionReasons } = getActions();
+  const { canThrow, canCapture, canBuild, buildTarget, buildTargets, reasons: actionReasons } = getActions();
 
   const toggleFloorCard = (id: string) => {
     if (state.currentTurn !== myIndex) return;
@@ -1434,15 +1258,7 @@ export default function App() {
   const onLeaveRoom = () => {
     const finish = () => { clearSession(); window.location.reload(); };
     if (isMultiplayer && !isHost && mqttClientRef.current && peerId) {
-      const room = state.roomId || joinId;
-      try {
-        mqttClientRef.current.publish(
-          `seep_game_${room}`,
-          JSON.stringify({ type: 'PLAYER_LEAVE', payload: { peerId } })
-        );
-      } catch (e) { console.error('PLAYER_LEAVE publish error:', e); }
-      // Give MQTT a beat to flush the packet before the page tears down.
-      setTimeout(finish, 200);
+      void sendToHost({ type: 'PLAYER_LEAVE' }).finally(() => setTimeout(finish, 200));
       return;
     }
     finish();
@@ -1455,6 +1271,7 @@ export default function App() {
         isMultiplayer={isMultiplayer}
         isHost={isHost}
         peerId={peerId}
+        inviteCode={inviteCode}
         myIndex={myIndex}
         playerName={playerName}
         setPlayerName={setPlayerName}
@@ -1483,7 +1300,7 @@ export default function App() {
 
   const gameContext: GameContextValue = {
     state, dispatch, handleDispatch,
-    myIndex, isHost, isMultiplayer, isSpectator, peerId, joinId, isDisconnected,
+    myIndex, isHost, isMultiplayer, isSpectator, peerId, joinId, inviteCode, isDisconnected,
     selectedCardId, setSelectedCardId,
     selectedFloorIds, setSelectedFloorIds,
     selectedHouseIds, setSelectedHouseIds,
@@ -1494,7 +1311,7 @@ export default function App() {
     chatUnread, markChatRead, sendChat,
     visualThrow, visualCapturePile, sweepingToPlayer, mobileOpponentSource,
     showSeepAnim,
-    canThrow, canCapture, canBuild, buildTarget, actionReasons,
+    canThrow, canCapture, canBuild, buildTarget, buildTargets, actionReasons,
     executeAction, executeBid, canBid, bidReason,
     toggleFloorCard, toggleHouse,
     topPlayer, leftPlayer, rightPlayer, bottomPlayer,

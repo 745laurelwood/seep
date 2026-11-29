@@ -9,13 +9,13 @@ import {
 import { SEEP_POINTS, getPointsForCard } from '../rules';
 
 /** HUD panel — top-left score display */
-export function HUD({ state, isMultiplayer, roomId }: {
-  state: GameState; isMultiplayer: boolean; roomId: string;
+export function HUD({ state, isMultiplayer, roomId, inviteCode }: {
+  state: GameState; isMultiplayer: boolean; roomId: string; inviteCode?: string;
 }) {
   const [copied, setCopied] = useState(false);
   const copyRoom = () => {
     if (!roomId) return;
-    navigator.clipboard.writeText(roomId).then(() => {
+    navigator.clipboard.writeText(inviteCode || roomId).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1400);
     }).catch(() => {});
@@ -125,12 +125,13 @@ export function SeepOverlay() {
 }
 
 /** Action buttons (Throw / Capture / Build) */
-export function ActionBar({ canThrow, canCapture, canBuild, buildTarget, onAction, reasons, isBidding, canBid, bidReason, onBid }: {
+export function ActionBar({ canThrow, canCapture, canBuild, buildTarget, buildTargets = [], onAction, reasons, isBidding, canBid, bidReason, onBid }: {
   canThrow: boolean;
   canCapture: boolean;
   canBuild: boolean;
   buildTarget?: number;
-  onAction: (type: 'CAPTURE' | 'THROW' | 'BUILD') => void;
+  buildTargets?: number[];
+  onAction: (type: 'CAPTURE' | 'THROW' | 'BUILD', buildRank?: number) => void;
   reasons?: { throw?: string; capture?: string; build?: string };
   isBidding?: boolean;
   canBid?: boolean;
@@ -146,11 +147,13 @@ export function ActionBar({ canThrow, canCapture, canBuild, buildTarget, onActio
       ]
     : [
         { label: 'Throw',   type: 'THROW',   enabled: canThrow,   tooltip: reasons?.throw },
-        { label: 'Build',   type: 'BUILD',   enabled: canBuild,   tooltip: reasons?.build },
+        { label: canBuild && buildTargets.length <= 1 ? `Build ${getRankLabel(buildTarget!)}` : 'Build', type: 'BUILD', enabled: canBuild, tooltip: reasons?.build },
         { label: 'Capture', type: 'CAPTURE', enabled: canCapture, tooltip: reasons?.capture },
       ];
 
   const [activeTooltip, setActiveTooltip] = useState<BtnType | null>(null);
+  const [showBuildRanks, setShowBuildRanks] = useState(false);
+  React.useEffect(() => setShowBuildRanks(false), [buildTargets.join(','), canBuild]);
   const tooltipTimerRef = React.useRef<number | null>(null);
   const showTooltip = (type: BtnType) => {
     if (tooltipTimerRef.current) window.clearTimeout(tooltipTimerRef.current);
@@ -174,7 +177,17 @@ export function ActionBar({ canThrow, canCapture, canBuild, buildTarget, onActio
           style={{ isolation: 'isolate', zIndex: 9999 }}
           onMouseEnter={() => { if (b.tooltip) setActiveTooltip(b.type); }}
           onMouseLeave={() => { if (activeTooltip === b.type) clearTooltip(); }}
+          onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setShowBuildRanks(false); }}
         >
+          {b.type === 'BUILD' && canBuild && showBuildRanks && (
+            <div role="menu" aria-label="Build house rank" className="absolute left-1/2 -translate-x-1/2 bottom-full mb-2 p-2 rounded-xl flex flex-col gap-1" style={{ zIndex: 999, background: 'var(--bg-1)', border: '1px solid var(--line)', minWidth: 120 }}>
+              {buildTargets.map(rank => (
+                <button key={rank} role="menuitem" className="btn-accent px-3 py-2 rounded-lg text-sm whitespace-nowrap" onClick={() => { setShowBuildRanks(false); onAction('BUILD', rank); }}>
+                  Build {getRankLabel(rank)}
+                </button>
+              ))}
+            </div>
+          )}
           {b.tooltip && activeTooltip === b.type && (
             <div
               className="absolute left-1/2 -translate-x-1/2 bottom-full mb-2 px-3 py-1.5 rounded-md text-[color:var(--fg)] text-xs leading-snug text-center transition-opacity duration-75 pointer-events-none"
@@ -191,9 +204,13 @@ export function ActionBar({ canThrow, canCapture, canBuild, buildTarget, onActio
               }
               clearTooltip();
               if (b.type === 'BID') { onBid?.(); return; }
-              onAction(b.type);
+              if (b.type === 'BUILD' && buildTargets.length > 1) { setShowBuildRanks(prev => !prev); return; }
+              setShowBuildRanks(false);
+              onAction(b.type, b.type === 'BUILD' ? buildTarget : undefined);
             }}
             aria-disabled={!b.enabled}
+            aria-haspopup={b.type === 'BUILD' && buildTargets.length > 1 ? 'menu' : undefined}
+            aria-expanded={b.type === 'BUILD' && buildTargets.length > 1 ? showBuildRanks : undefined}
             className={`
               w-full px-3 sm:px-4 py-3 rounded-2xl text-sm font-semibold
               transition-all flex items-center justify-center gap-1.5
