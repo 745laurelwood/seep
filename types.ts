@@ -42,6 +42,7 @@ export interface GameState {
   floor: Card[];
   houses: House[];
   deck: Card[];
+  undealtCount?: number; // Public count when an encrypted seat view omits the deck.
   currentTurn: number;
   dealerIndex: number; // Tracks who dealt the current round
   bidderIndex: number; // Tracks who is bidding/bid in the current round

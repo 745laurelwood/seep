@@ -35,9 +35,17 @@ Only the bid card may be thrown on the first turn. A build must target the bid r
 
 ### Regular turns — exactly one of:
 
-1. **Throw**: Place a hand card on the floor.
+1. **Throw**: Place a hand card on the floor only when it cannot capture anything.
 2. **Capture**: Play a card whose rank equals the sum of selected floor cards, or matches an existing house's rank.
-3. **Build**: Combine a hand card with floor cards to form a house of rank **9–K**. You must already hold another card of the target house rank in your hand.
+3. **Build**: Combine a hand card with floor cards to form a house of rank **9–K**. You must retain another card of the target rank, or absorb a partner-owned house of that rank. When a selection supports several ranks, the Build button lets you choose the rank.
+
+Captures and builds are **greedy**: also take every other available group of the target rank. A player's last card matching an owned house must be reserved for capturing it.
+
+### Houses and Laurelwood Mode
+
+A house stays intact as one unit of its declared rank. A build may merge it into the same rank or raise an uncemented house to a higher rank; it may never split the house's constituent cards into smaller groups. A house becomes **cemented** once its cards total at least twice its rank. Cemented houses can only be captured or merged at the same rank.
+
+**Laurelwood Mode**, enabled by default, also lets uncemented houses join capture sums with loose cards. For example, a fragile House of 9 plus a loose 2 can be captured by a J. The greedy rule includes these house-plus-card groups for both captures and builds. Cemented houses remain immune to these sums.
 
 ### Seep
 
@@ -55,7 +63,7 @@ Clearing the **entire floor** — every loose card and every house — in a sing
 
 ### End of round
 
-Any cards still on the floor at the end of the round go to the team that made the **last capture**.
+Any cards still on the floor at the end of the round go to the team that made the **last capture**, or the dealer's team if nobody captured.
 
 ### Winning
 

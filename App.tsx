@@ -2,7 +2,7 @@ import React, { useState, useEffect, useReducer, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import mqtt from 'mqtt';
 import { Card, ChatMessage, GameState, House, Player, Spectator, Suit } from './types';
-import { findSumCombinations, getPossibleMoves, canCaptureWithRank, canPerfectlyPartition } from './utils/gameLogic';
+import { findSumCombinations, getPossibleMoves, canCaptureWithRank, canPerfectlyPartition, canCaptureFromFloor, getBuildOptions } from './utils/gameLogic';
 import { sounds } from './utils/sound';
 import { flipTransition } from '@laurelwood/card-class';
 import { loadSession, saveSession, clearSession, SavedSession } from './utils/session';
@@ -13,7 +13,7 @@ import {
 } from './constants';
 import {
   NUM_PLAYERS,
-  MIN_HOUSE_RANK, MAX_HOUSE_RANK, VALID_HOUSE_RANKS,
+  MIN_HOUSE_RANK, VALID_HOUSE_RANKS,
   getPointsForCard,
 } from './rules';
 import { Action, INITIAL_STATE, makeEmptyPlayer, gameReducer } from './gameReducer';
@@ -1164,12 +1164,13 @@ export default function App() {
   };
 
   // ── Human move execution ──
-  const executeAction = (type: 'CAPTURE' | 'THROW' | 'BUILD') => {
+  const executeAction = (type: 'CAPTURE' | 'THROW' | 'BUILD', requestedBuildRank?: number) => {
     if (!selectedCardId) return;
     const handCard = state.players[myIndex].hand.find(c => c.id === selectedCardId);
-    const buildRank = type === 'BUILD' && handCard
-      ? getActions().buildTarget
-      : undefined;
+    const actions = getActions();
+    if ((type === 'THROW' && !actions.canThrow) || (type === 'CAPTURE' && !actions.canCapture) || (type === 'BUILD' && !actions.canBuild)) return;
+    const buildRank = type === 'BUILD' && handCard ? requestedBuildRank ?? actions.buildTarget : undefined;
+    if (type === 'BUILD' && !actions.buildTargets.includes(buildRank!)) return;
 
     const actionPayload = {
       playerIndex: myIndex,
@@ -1222,6 +1223,7 @@ export default function App() {
     const noActions = {
       canThrow: false, canCapture: false, canBuild: false,
       buildTarget: undefined as number | undefined,
+      buildTargets: [] as number[],
       reasons: noReasons,
     };
     if (!state.players[myIndex]) return { ...noActions, reasons: { throw: 'Waiting for player', capture: 'Waiting for player', build: 'Waiting for player' } };
@@ -1250,7 +1252,7 @@ export default function App() {
     let canThrow = floorSelected.length === 0 && housesSelected.length === 0;
     if (!canThrow) reasons.throw = 'Deselect floor items to throw';
     if (canThrow) {
-      if (canCaptureWithRank(state.floor, handCard.rank) || state.houses.some(h => h.rank === handCard.rank)) {
+      if (canCaptureFromFloor(state.floor, state.houses, handCard.rank, state.allowFragileHouses)) {
         canThrow = false;
         reasons.throw = `This ${handLabel} can capture something on the floor`;
       }
@@ -1314,74 +1316,22 @@ export default function App() {
     }
 
     // ── Build Validation ──
-    const potentialCardsForBuild = [handCard, ...floorSelected];
-    housesSelected.forEach(h => potentialCardsForBuild.push(...h.cards));
-    const totalPotentialSum = potentialCardsForBuild.reduce((s, c) => s + c.rank, 0);
-
-    let canBuild = false;
-    let computedBuildTarget: number | undefined = undefined;
-
-    if (floorSelected.length === 0 && housesSelected.length === 0) {
-      reasons.build = 'Select floor cards and/or houses to build with';
-    } else {
-      let lastFailure: string | undefined;
-      for (let R = MIN_HOUSE_RANK; R <= MAX_HOUSE_RANK; R++) {
-        const rLabel = getRankLabel(R);
-        if (housesSelected.some(h => h.isCemented && h.rank !== R)) {
-          lastFailure = "You can't break a cemented house of a different rank";
-          continue;
-        }
-        if (!(totalPotentialSum % R === 0 && canPerfectlyPartition(potentialCardsForBuild, R))) {
-          continue;
-        }
-        const hasTargetInHand = state.players[myIndex].hand.filter(c => c.id !== handCard.id).some(c => c.rank === R);
-        const myTeam = state.players[myIndex].team;
-        const partnerOwnedExistingTargetHouse = housesSelected.some(h =>
-           h.rank === R &&
-           h.ownerIndices.some(idx => idx !== myIndex && state.players[idx].team === myTeam)
-        );
-        if (!hasTargetInHand && !partnerOwnedExistingTargetHouse) {
-          lastFailure = `You need a ${rLabel} in hand (or a partner-owned House of ${rLabel}) to build ${rLabel}`;
-          continue;
-        }
-        const sameRankHouseLeft = unselectedHouses.some((h: House) => h.rank === R);
-        let greedyOk: boolean;
-        if (state.allowFragileHouses) {
-          const unselectedUncementedDiffRank = unselectedHouses.filter((h: House) => !h.isCemented && h.rank !== R);
-          const simulated = [...unselectedFloor, ...unselectedUncementedDiffRank.map((h: House) => ({ id: h.id, rank: h.rank } as Card))];
-          greedyOk = !sameRankHouseLeft && !canCaptureWithRank(simulated, R);
-        } else {
-          greedyOk = !sameRankHouseLeft && !canCaptureWithRank(unselectedFloor, R);
-        }
-        if (!greedyOk) {
-          lastFailure = sameRankHouseLeft
-            ? `You must also absorb the other House of ${rLabel} on the floor`
-            : `You must also absorb every group of ${rLabel} left on the floor`;
-          continue;
-        }
-        canBuild = true;
-        computedBuildTarget = R;
-        break;
-      }
-      if (!canBuild) {
-        reasons.build = lastFailure ?? `Selection doesn't form a valid house (9–${getRankLabel(MAX_HOUSE_RANK)})`;
-      }
-    }
-    if (canBuild && lastCardReservedForOwnedHouse) {
-      canBuild = false;
-      reasons.build = reservedReason;
-    }
-    const buildTarget = computedBuildTarget;
+    const isFirstTurn = state.currentTurn === state.bidderIndex
+      && (state.undealtCount ?? state.deck.length) > 0;
+    const buildOptions = getBuildOptions({
+      hand: state.players[myIndex].hand, card: handCard, floor: state.floor, houses: state.houses,
+      selectedFloor: floorSelected, selectedHouses: housesSelected, myIndex, players: state.players,
+      allowFragileHouses: state.allowFragileHouses,
+      requiredRank: isFirstTurn && state.bidRank ? state.bidRank : undefined,
+    });
+    const buildTargets = buildOptions.ranks;
+    const canBuild = buildTargets.length > 0;
+    const buildTarget = buildTargets[0];
+    if (!canBuild) reasons.build = buildOptions.reason;
 
     // ── First-turn constraint ──
-    const isFirstTurn = state.currentTurn === state.bidderIndex
-      && state.deck.length > 0;
     if (isFirstTurn && state.bidRank) {
       const bidLabel = getRankLabel(state.bidRank);
-      if (canBuild && buildTarget !== state.bidRank) {
-        canBuild = false;
-        reasons.build = `Build must target your bid (${bidLabel}) on the first turn`;
-      }
       if (canCapture && handCard.rank !== state.bidRank) {
         canCapture = false;
         reasons.capture = `Only the bid card (${bidLabel}) can capture on the first turn`;
@@ -1392,10 +1342,10 @@ export default function App() {
       }
     }
 
-    return { canThrow, canCapture, canBuild, buildTarget, reasons };
+    return { canThrow, canCapture, canBuild, buildTarget, buildTargets, reasons };
   };
 
-  const { canThrow, canCapture, canBuild, buildTarget, reasons: actionReasons } = getActions();
+  const { canThrow, canCapture, canBuild, buildTarget, buildTargets, reasons: actionReasons } = getActions();
 
   const toggleFloorCard = (id: string) => {
     if (state.currentTurn !== myIndex) return;
@@ -1494,7 +1444,7 @@ export default function App() {
     chatUnread, markChatRead, sendChat,
     visualThrow, visualCapturePile, sweepingToPlayer, mobileOpponentSource,
     showSeepAnim,
-    canThrow, canCapture, canBuild, buildTarget, actionReasons,
+    canThrow, canCapture, canBuild, buildTarget, buildTargets, actionReasons,
     executeAction, executeBid, canBid, bidReason,
     toggleFloorCard, toggleHouse,
     topPlayer, leftPlayer, rightPlayer, bottomPlayer,

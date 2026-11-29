@@ -116,7 +116,7 @@ export const MobileView: React.FC = () => {
     mobileChatOpen, setMobileChatOpen,
     chatUnread, markChatRead, sendChat,
     visualThrow, sweepingToPlayer, mobileOpponentSource,
-    canThrow, canCapture, canBuild, buildTarget, actionReasons,
+    canThrow, canCapture, canBuild, buildTarget, buildTargets, actionReasons,
     executeAction, executeBid, canBid, bidReason, showSeepAnim,
   } = useGame();
 
@@ -435,6 +435,7 @@ export const MobileView: React.FC = () => {
               canCapture={canCapture}
               canBuild={canBuild}
               buildTarget={buildTarget}
+              buildTargets={buildTargets}
               onAction={executeAction}
               reasons={actionReasons}
             />

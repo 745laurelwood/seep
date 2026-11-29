@@ -1,5 +1,6 @@
 import { Card, Move, House, Player } from '../types';
 import { VALID_HOUSE_RANKS } from '../rules';
+import { getRankLabel } from '../constants';
 
 /**
  * Find all combinations of floor cards that sum up to the target value.
@@ -80,6 +81,77 @@ export const canPerfectlyPartition = (cards: Card[], targetRank: number): boolea
 export const canCaptureWithRank = (floor: Card[], rank: number): boolean => {
   if (floor.length === 0 || rank <= 0) return false;
   return findSumCombinations(floor, rank).length > 0;
+};
+
+// A house is an indivisible rank-unit, even when Laurelwood Mode lets it join
+// a sum. Its constituent cards are only unpacked after the move is committed.
+const houseUnit = (house: House): Card => ({ id: house.id, rank: house.rank } as Card);
+
+export const canCaptureFromFloor = (floor: Card[], houses: House[], rank: number, allowFragileHouses: boolean): boolean =>
+  houses.some(h => h.rank === rank) || canCaptureWithRank([
+    ...floor,
+    ...(allowFragileHouses ? houses.filter(h => !h.isCemented).map(houseUnit) : []),
+  ], rank);
+
+export const getBuildOptions = ({ hand, card, floor, houses, selectedFloor, selectedHouses, myIndex, players, allowFragileHouses, requiredRank }: {
+  hand: Card[];
+  card: Card;
+  floor: Card[];
+  houses: House[];
+  selectedFloor: Card[];
+  selectedHouses: House[];
+  myIndex: number;
+  players: Player[];
+  allowFragileHouses: boolean;
+  requiredRank?: number;
+}): { ranks: number[]; reason?: string } => {
+  if (selectedFloor.length === 0 && selectedHouses.length === 0) {
+    return { ranks: [], reason: 'Select floor cards and/or houses to build with' };
+  }
+  if (hand.filter(c => c.rank === card.rank).length === 1 && houses.some(h => h.rank === card.rank && h.ownerIndices.includes(myIndex))) {
+    return { ranks: [], reason: `Last ${getRankLabel(card.rank)} must capture ${getRankLabel(card.rank)}🏠` };
+  }
+
+  const selectedIds = new Set([...selectedFloor, ...selectedHouses].map(item => item.id));
+  const remainingFloor = floor.filter(c => !selectedIds.has(c.id));
+  const remainingHouses = houses.filter(h => !selectedIds.has(h.id));
+  const ranks: number[] = [];
+  let reason: string | undefined;
+  for (const rank of VALID_HOUSE_RANKS) {
+    if (requiredRank !== undefined && rank !== requiredRank) continue;
+    const label = getRankLabel(rank);
+    if (selectedHouses.some(h => h.isCemented && h.rank !== rank)) {
+      reason = "You can't break a cemented house of a different rank";
+      continue;
+    }
+    if (selectedHouses.some(h => h.rank > rank)) {
+      reason = "A house can only keep its rank or be raised to a higher rank";
+      continue;
+    }
+    // Same-rank houses already consist of complete groups. Other houses must
+    // remain intact while being raised, so validate their declared ranks.
+    const material = [card, ...selectedFloor, ...selectedHouses.filter(h => h.rank !== rank).map(houseUnit)];
+    if (!canPerfectlyPartition(material, rank)) continue;
+    const hasTargetInHand = hand.some(c => c.id !== card.id && c.rank === rank);
+    const hasPartnerHouse = selectedHouses.some(h => h.rank === rank && h.ownerIndices.some(idx => idx !== myIndex && players[idx].team === players[myIndex].team));
+    if (!hasTargetInHand && !hasPartnerHouse) {
+      reason = `You need a ${label} in hand (or a partner-owned House of ${label}) to build ${label}`;
+      continue;
+    }
+    if (canCaptureFromFloor(remainingFloor, remainingHouses, rank, allowFragileHouses)) {
+      reason = remainingHouses.some(h => h.rank === rank)
+        ? `You must also absorb the other House of ${label} on the floor`
+        : `You must also absorb every group of ${label} left on the floor`;
+      continue;
+    }
+    ranks.push(rank);
+  }
+  return {
+    ranks,
+    reason: ranks.length > 0 ? undefined : reason ?? (requiredRank !== undefined
+      ? `Build must target your bid (${getRankLabel(requiredRank)}) on the first turn`
+      : "Selection doesn't form a valid house (9–K)"),
+  };
 };
 
 /**
@@ -178,15 +250,18 @@ export const getPossibleMoves = (hand: Card[], floor: Card[], houses: House[], m
       const neededSum = targetRank - card.rank;
       if (neededSum >= 0) {
         // If neededSum is 0, we're building directly on top of something (usually an existing house or a single matching card)
-        const floorCombos = neededSum > 0 ? findSumCombinations(floor, neededSum) : [[]];
+        const lowerHouses = houses.filter(h => !h.isCemented && h.rank < targetRank);
+        const buildPool = [...floor, ...lowerHouses.map(houseUnit)];
+        const floorCombos = neededSum > 0 ? findSumCombinations(buildPool, neededSum) : [[]];
 
         if (floorCombos.length > 0) {
           const baseGroup = floorCombos[0];
-          const remainingFloor = floor.filter(c => !baseGroup.includes(c));
+          const baseIds = new Set(baseGroup.map(item => item.id));
+          const remainingPool = buildPool.filter(item => !baseIds.has(item.id) && (allowFragileHouses || !lowerHouses.some(h => h.id === item.id)));
 
           // Greedily grab disjoint groups summing to targetRank from the remainder.
           const extraLoose: Card[] = [];
-          let remaining = [...remainingFloor];
+          let remaining = [...remainingPool];
           let g = 0;
           while (g++ < 32) {
             const cs = findSumCombinations(remaining, targetRank);
@@ -199,7 +274,9 @@ export const getPossibleMoves = (hand: Card[], floor: Card[], houses: House[], m
           }
 
           // Extra houses must match target rank. We allow cemented houses as long as their lock matches the targetRank!
-          const extraHouses = houses.filter(h => h.rank === targetRank);
+          const selectedIds = new Set([...baseGroup, ...extraLoose].map(item => item.id));
+          const extraHouses = houses.filter(h => h.rank === targetRank || selectedIds.has(h.id));
+          const selectedFloor = floor.filter(c => selectedIds.has(c.id));
 
           if (baseGroup.length > 0 || extraLoose.length > 0 || extraHouses.length > 0) {
             const myTeam = players[myIndex].team;
@@ -207,11 +284,14 @@ export const getPossibleMoves = (hand: Card[], floor: Card[], houses: House[], m
               h.ownerIndices.some(idx => idx !== myIndex && players[idx].team === myTeam)
             );
 
-            if (hasTargetInHand || hasPartnerHouse) {
+            if ((hasTargetInHand || hasPartnerHouse) && getBuildOptions({
+              hand, card, floor, houses, selectedFloor, selectedHouses: extraHouses,
+              myIndex, players, allowFragileHouses, requiredRank: targetRank,
+            }).ranks.length > 0) {
                moves.push({
                  card,
                  type: 'BUILD',
-                 capturedCards: [...baseGroup, ...extraLoose],
+                 capturedCards: selectedFloor,
                  capturedHouses: extraHouses,
                  buildRank: targetRank,
                });
@@ -222,11 +302,7 @@ export const getPossibleMoves = (hand: Card[], floor: Card[], houses: House[], m
     }
 
     // ── 3. Throw — only if this card cannot capture anything ──
-    const fragileFloorForThrow = allowFragileHouses
-      ? [...floor, ...uncementedHouses.map(h => ({ id: h.id, rank: h.rank } as Card))]
-      : floor;
-    const cardCanCapture = canCaptureWithRank(fragileFloorForThrow, card.rank)
-      || matchingHouses.length > 0;
+    const cardCanCapture = canCaptureFromFloor(floor, houses, card.rank, allowFragileHouses);
 
     if (!cardCanCapture && !reservedForCapture) {
       moves.push({ card, type: 'THROW' });
