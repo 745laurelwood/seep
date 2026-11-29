@@ -13,6 +13,7 @@ interface LobbyProps {
   isMultiplayer: boolean;
   isHost: boolean;
   peerId: string;
+  inviteCode: string;
   myIndex: number;
   playerName: string;
   setPlayerName: (n: string) => void;
@@ -33,7 +34,7 @@ interface LobbyProps {
 }
 
 export const Lobby: React.FC<LobbyProps> = ({
-  state, isMultiplayer, isHost, peerId, myIndex,
+  state, isMultiplayer, isHost, peerId, inviteCode, myIndex,
   playerName, setPlayerName,
   fragileHouses, setFragileHouses,
   joinId, setJoinId,
@@ -112,15 +113,15 @@ export const Lobby: React.FC<LobbyProps> = ({
             <div className="flex gap-2">
               <input
                 type="text"
-                placeholder="Room ID"
+                placeholder="Paste invitation"
                 value={joinId}
-                onChange={e => setJoinId(e.target.value.toUpperCase())}
-                autoCapitalize="characters"
+                onChange={e => setJoinId(e.target.value)}
+                autoCapitalize="none"
                 autoComplete="off"
                 autoCorrect="off"
                 spellCheck={false}
                 className="flex-1 rounded-xl px-4 py-3 text-center focus:outline-none font-semibold transition-all"
-                style={{ ...lobbyInputStyle, textTransform: 'uppercase' }}
+                style={lobbyInputStyle}
               />
               <button
                 onClick={() => onJoinRoom()}
@@ -169,13 +170,13 @@ export const Lobby: React.FC<LobbyProps> = ({
           )}
           {isHost && (
             <div className="mb-5 p-4 rounded-xl text-center" style={{ background: 'var(--bg-1)', border: '1px solid var(--line)' }}>
-              <p className="text-xs mb-1" style={{ color: 'var(--dim)' }}>Share this Room ID with friends:</p>
+              <p className="text-xs mb-1" style={{ color: 'var(--dim)' }}>Copy this invitation for friends:</p>
               <p
-                className="text-xl sm:text-2xl font-mono tracking-widest select-all cursor-pointer hover:brightness-110"
+                className="text-xl sm:text-2xl font-mono tracking-widest cursor-pointer hover:brightness-110"
                 style={{ color: 'var(--accent)' }}
-                onClick={() => navigator.clipboard.writeText(peerId)}
+                onClick={() => navigator.clipboard.writeText(inviteCode)}
               >
-                {peerId}
+                {state.roomId} · Copy invitation
               </p>
             </div>
           )}

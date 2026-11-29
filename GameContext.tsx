@@ -15,6 +15,7 @@ export interface GameContextValue {
   isSpectator: boolean;
   peerId: string;
   joinId: string;
+  inviteCode: string;
   isDisconnected: boolean;
 
   // Selection

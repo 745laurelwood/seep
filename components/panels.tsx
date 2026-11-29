@@ -9,13 +9,13 @@ import {
 import { SEEP_POINTS, getPointsForCard } from '../rules';
 
 /** HUD panel — top-left score display */
-export function HUD({ state, isMultiplayer, roomId }: {
-  state: GameState; isMultiplayer: boolean; roomId: string;
+export function HUD({ state, isMultiplayer, roomId, inviteCode }: {
+  state: GameState; isMultiplayer: boolean; roomId: string; inviteCode?: string;
 }) {
   const [copied, setCopied] = useState(false);
   const copyRoom = () => {
     if (!roomId) return;
-    navigator.clipboard.writeText(roomId).then(() => {
+    navigator.clipboard.writeText(inviteCode || roomId).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1400);
     }).catch(() => {});

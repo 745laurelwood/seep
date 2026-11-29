@@ -77,3 +77,9 @@ The match ends once one team **leads the other by 100 or more points**. That tea
 pnpm install
 pnpm run dev
 ```
+
+## Multiplayer invitations
+
+The host copies a complete invitation for friends to paste into Join. The invitation pins the host's identity; a bare four-character room ID is insufficient. State and actions travel through authenticated, pairwise encryption over the broker. Players receive only their own hand and public card counts; spectators receive no private cards. The host sees the complete game and enforces seat ownership, legal turns, and move rules.
+
+Secure reconnects retain each browser's private identity and the pinned invitation. Saved rooms from the older plaintext protocol are preserved but cannot resume online because their seat identities cannot be verified. The broker can still interrupt delivery, and the host must be trusted. Presence checks pause the game after a disconnected player's signed heartbeats expire.

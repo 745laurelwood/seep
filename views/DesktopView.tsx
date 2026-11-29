@@ -9,7 +9,7 @@ import { Z_HUD } from '../constants';
 
 export const DesktopView: React.FC = () => {
   const {
-    state, isMultiplayer, myIndex,
+    state, isMultiplayer, myIndex, inviteCode,
     topPlayer, leftPlayer, rightPlayer, bottomPlayer,
     logEndRef, showSeepAnim,
     chatUnread, markChatRead, sendChat,
@@ -26,7 +26,7 @@ export const DesktopView: React.FC = () => {
         style={{ zIndex: Z_HUD, top: 'var(--safe-t)' }}
       >
         <div className="pointer-events-auto">
-          <HUD state={state} isMultiplayer={isMultiplayer} roomId={state.roomId || ''} />
+          <HUD state={state} isMultiplayer={isMultiplayer} roomId={state.roomId || ''} inviteCode={inviteCode} />
         </div>
         {/* No GameLog panel here on purpose — remembering past plays is part
             of the game. The component is in @laurelwood/card-class if this
